@@ -133,6 +133,7 @@ class ResearchJobDispatcherTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void pollDrainsTheQueueUpToTheConcurrencyLimit() throws Exception {
         UUID second = UUID.randomUUID();
         UUID third = UUID.randomUUID();

@@ -15,7 +15,7 @@
   <artifactId>proofly-backend</artifactId>
   <version>0.1.0</version>
   <name>proofly-backend</name>
-  <description>Proofly backend — system of record, public REST+SSE API, job dispatch</description>
+  <description>Proofly backend - system of record, public REST+SSE API, job dispatch</description>
 
   <properties>
     <java.version>21</java.version>

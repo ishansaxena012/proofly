@@ -11,6 +11,8 @@ import logging
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 
 from app.api.schemas import (
+    BatchExecuteRequest,
+    BatchExecuteResponse,
     CancelResponse,
     ErrorResponse,
     ExecuteRequest,
@@ -79,6 +81,46 @@ async def execute_research(
         accepted=accepted,
         status=JobStatus.RUNNING.value if accepted else "ALREADY_RUNNING",
     )
+
+
+@router.post(
+    "/execute-batch",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=BatchExecuteResponse,
+)
+async def execute_research_batch(
+    payload: BatchExecuteRequest,
+    runner: ResearchJobRunner = Depends(get_runner),
+) -> BatchExecuteResponse:
+    if not payload.jobs:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=ErrorResponse.payload(
+                ErrorCode.VALIDATION_ERROR.value, "jobs must contain at least one item."
+            ),
+        )
+    responses: list[ExecuteResponse] = []
+    for item in payload.jobs:
+        if not item.research_job_id.strip() or not item.product_query.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=ErrorResponse.payload(
+                    ErrorCode.VALIDATION_ERROR.value,
+                    "Each job must include non-empty researchJobId and productQuery.",
+                ),
+            )
+    for item in payload.jobs:
+        accepted = runner.start(
+            item.research_job_id, item.product_query.strip(), item.demo_mode
+        )
+        responses.append(
+            ExecuteResponse(
+                research_job_id=item.research_job_id,
+                accepted=accepted,
+                status=JobStatus.RUNNING.value if accepted else "ALREADY_RUNNING",
+            )
+        )
+    return BatchExecuteResponse(jobs=responses)
 
 
 @router.post("/{research_job_id}/followup", response_model=FollowupResponse)

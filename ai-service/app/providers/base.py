@@ -8,6 +8,7 @@ active. Every provider has a deterministic mock counterpart that is selected whe
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import asyncio
 from datetime import date
 
 from pydantic import BaseModel, Field
@@ -101,6 +102,25 @@ class LLMProvider(ABC):
         """Return one embedding vector per input text."""
 
 
+async def _gather_search_queries(queries: list[str], search_fn, limit: int) -> list:
+    if not queries:
+        return []
+    outcomes = await asyncio.gather(
+        *(search_fn(query, limit=limit) for query in queries),
+        return_exceptions=True,
+    )
+    results = []
+    errors: list[Exception] = []
+    for outcome in outcomes:
+        if isinstance(outcome, Exception):
+            errors.append(outcome)
+        else:
+            results.extend(outcome)
+    if not results and len(errors) == len(queries):
+        raise errors[0]
+    return results
+
+
 class SearchProvider(ABC):
     name: str = "abstract"
 
@@ -113,12 +133,11 @@ class SearchProvider(ABC):
     ) -> list[SearchResult]:
         seen: set[str] = set()
         merged: list[SearchResult] = []
-        for query in queries:
-            for result in await self.search(query, limit=limit_per_query):
-                if result.url in seen:
-                    continue
-                seen.add(result.url)
-                merged.append(result)
+        for result in await _gather_search_queries(queries, self.search, limit_per_query):
+            if result.url in seen:
+                continue
+            seen.add(result.url)
+            merged.append(result)
         return merged
 
     @abstractmethod
@@ -136,12 +155,11 @@ class RedditProvider(ABC):
     async def search_many(self, queries: list[str], *, limit_per_query: int = 10) -> list[RedditPost]:
         seen: set[str] = set()
         merged: list[RedditPost] = []
-        for query in queries:
-            for post in await self.search(query, limit=limit_per_query):
-                if post.id in seen:
-                    continue
-                seen.add(post.id)
-                merged.append(post)
+        for post in await _gather_search_queries(queries, self.search, limit_per_query):
+            if post.id in seen:
+                continue
+            seen.add(post.id)
+            merged.append(post)
         return merged
 
     @abstractmethod
@@ -159,12 +177,11 @@ class YouTubeProvider(ABC):
     async def search_many(self, queries: list[str], *, limit_per_query: int = 5) -> list[YouTubeVideo]:
         seen: set[str] = set()
         merged: list[YouTubeVideo] = []
-        for query in queries:
-            for video in await self.search(query, limit=limit_per_query):
-                if video.video_id in seen:
-                    continue
-                seen.add(video.video_id)
-                merged.append(video)
+        for video in await _gather_search_queries(queries, self.search, limit_per_query):
+            if video.video_id in seen:
+                continue
+            seen.add(video.video_id)
+            merged.append(video)
         return merged
 
     @abstractmethod

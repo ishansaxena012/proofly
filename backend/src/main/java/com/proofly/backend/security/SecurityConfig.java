@@ -123,6 +123,7 @@ public class SecurityConfig {
      * Lazily-resolving decoder: the JWKS is fetched on first token validation rather than
      * at startup, so the backend still boots when the issuer is briefly unreachable.
      */
+    @SuppressWarnings("unchecked")
     private JwtDecoder jwtDecoder() {
         String issuer = properties.security().jwtIssuerUri();
         NimbusJwtDecoder decoder = NimbusJwtDecoder.withIssuerLocation(issuer).build();

@@ -41,6 +41,20 @@ def test_kitchen_appliance_plan():
     assert {"Output Quality", "Cleaning & Maintenance"} <= names
 
 
+def test_expanded_categories_match_specific_dimensions():
+    for product, category, expected_dim in [
+        ("Apple iPad Air M2", "tablet", "Stylus & Accessories"),
+        ("Garmin Fenix 8", "smartwatch", "Health & Fitness Tracking"),
+        ("LG C4 OLED", "oled tv", "Picture Quality & HDR"),
+        ("Roborock S8 MaxV", "robot vacuum", "Navigation & Obstacle Avoidance"),
+        ("Keychron Q1 Pro", "mechanical keyboard", "Feel & Responsiveness"),
+    ]:
+        key, matched = resolve_category_key(category, product)
+        assert matched is True, f"{product} ({category}) should match a specific category"
+        assert key != "generic"
+        assert expected_dim in _names(product, category)
+
+
 def test_unknown_category_falls_back_to_generic_not_headphones():
     key, matched = resolve_category_key("garden hose reel")
     assert key == "generic"

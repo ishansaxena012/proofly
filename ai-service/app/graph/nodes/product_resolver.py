@@ -11,7 +11,12 @@ from __future__ import annotations
 import logging
 import re
 
-from app.graph.catalog import CATEGORY_ALIASES, resolve_category_key
+from app.graph.catalog import (
+    BRAND_ALIASES,
+    CATEGORY_ALIASES,
+    KNOWN_BRANDS,
+    resolve_category_key,
+)
 from app.graph.context import JobContext
 from app.graph.prompts import product_resolution_prompt
 from app.graph.schemas import ProductResolutionLLM
@@ -37,14 +42,6 @@ GENERIC_QUALIFIERS = {
     "over", "ear", "over-ear", "on-ear", "in-ear", "true", "smart", "portable", "gaming",
     "new", "latest", "pro", "premium", "cheap", "affordable", "the", "a", "an", "for", "with",
     "and", "of", "my", "me", "please", "review", "reviews",
-}
-
-KNOWN_BRANDS = {
-    "sony", "bose", "apple", "airpods", "samsung", "sennheiser", "jbl", "anker", "soundcore",
-    "dell", "lenovo", "hp", "asus", "acer", "razer", "microsoft", "google", "pixel", "xiaomi",
-    "oneplus", "nothing", "beyerdynamic", "audio-technica", "shure", "sonos", "bowers",
-    "delonghi", "breville", "sage", "philips", "dyson", "nespresso", "gaggia", "ninja",
-    "instant", "logitech", "steelseries", "framework", "macbook", "iphone", "galaxy",
 }
 
 _TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9\-]*")
@@ -85,34 +82,35 @@ def detect_ambiguity(query: str) -> tuple[bool, str, list[str]]:
         for alias in CATEGORY_ALIASES[category_key]:
             category_tokens.update(alias.split())
 
-    brand_tokens = [token for token in tokens if token in KNOWN_BRANDS]
-    distinctive = [
-        token
-        for token in tokens
-        if token not in GENERIC_QUALIFIERS
-        and token not in category_tokens
-        and token not in KNOWN_BRANDS
+    non_category_tokens = [
+        t for t in tokens
+        if t not in category_tokens and t not in GENERIC_QUALIFIERS
     ]
-    has_digit_token = any(any(char.isdigit() for char in token) for token in tokens)
-
-    if not brand_tokens and not has_digit_token and not distinctive:
+    if not non_category_tokens:
         return (
             True,
             "The query names a product category but no specific product.",
             _guidance(),
         )
-    if not brand_tokens and not has_digit_token:
+
+    brand_tokens = [token for token in tokens if token in KNOWN_BRANDS]
+    non_brand_tokens = [token for token in tokens if token not in KNOWN_BRANDS]
+
+    # If it is brand + category ONLY (e.g. "Sony headphones", "Apple laptop") and no specific model designation:
+    non_brand_phrase = " ".join(non_brand_tokens).strip()
+    all_category_aliases = set()
+    for aliases in CATEGORY_ALIASES.values():
+        all_category_aliases.update(aliases)
+    all_category_aliases.update({
+        "headphone", "headphones", "earphone", "earphones", "earbud", "earbuds",
+        "laptop", "laptops", "phone", "phones", "smartphone", "smartphones",
+        "speaker", "speakers", "coffee machine", "espresso machine", "vacuum",
+    })
+
+    if brand_tokens and non_brand_phrase in all_category_aliases:
         return (
             True,
-            "No brand or model identifier was found, so the query cannot be resolved to one "
-            "specific product.",
-            _guidance(),
-        )
-    if brand_tokens and not has_digit_token and not distinctive:
-        return (
-            True,
-            f"The query names the brand {brand_tokens[0]!r} and a product category but no "
-            f"specific model.",
+            f"The query names the brand {brand_tokens[0]!r} and a product category but no specific model.",
             _guidance(),
         )
     return False, "", []
@@ -139,11 +137,13 @@ def _parse_identifiers(query: str) -> tuple[str, str]:
         token = raw.strip(",.;:()[]")
         if not token:
             continue
-        if not brand and token.lower() in KNOWN_BRANDS:
-            brand = token.title()
+        token_lower = token.lower()
+        if not brand and token_lower in KNOWN_BRANDS:
+            brand = BRAND_ALIASES.get(token_lower, token.title())
         if not model and any(char.isdigit() for char in token) and len(token) > 1:
             model = token.upper()
     return brand, model
+
 
 
 async def product_resolver_node(ctx: JobContext, state: ResearchState) -> dict:
@@ -164,21 +164,42 @@ async def product_resolver_node(ctx: JobContext, state: ResearchState) -> dict:
     brand, model = _parse_identifiers(query)
     brand = brand or (llm_result.brand or "").strip()
     model = model or (llm_result.model or "").strip()
+
+    # If brand or model is still empty, infer reasonably from query tokens
+    tokens = query.strip().split()
+    if not brand and len(tokens) >= 1:
+        brand = tokens[0].title()
+    if not model and len(tokens) >= 2:
+        model = " ".join(tokens[1:])
+
     category_key, category_matched = resolve_category_key(query, llm_result.category)
     category = (llm_result.category or "").strip()
     if not category and category_matched:
         category = CATEGORY_ALIASES[category_key][0]
 
-    if not ambiguous and llm_result.ambiguous and not (brand and model):
-        # The deterministic check passed but the model is unsure and we have no
-        # brand+model pair to fall back on: prefer asking over guessing.
+    lowered_q = f" {query.lower().strip()} "
+    has_shopping_marker = any(m in lowered_q for m in SHOPPING_MARKERS)
+    has_comparison = any(m in lowered_q for m in MULTI_PRODUCT_MARKERS)
+
+    if has_shopping_marker or has_comparison or not query.strip():
         ambiguous = True
-        reason = llm_result.ambiguity_reason or (
-            "The product could not be resolved to a single specific model."
+        guidance = guidance or _guidance()
+    elif not llm_result.ambiguous and (llm_result.canonical_name or (brand and model)):
+        # LLM successfully identified the specific product
+        ambiguous = False
+        reason = ""
+    elif llm_result.ambiguous and not brand and not model:
+        ambiguous = True
+        reason = (
+            llm_result.ambiguity_reason
+            or reason
+            or "The product could not be resolved to a single specific model."
         )
         guidance = guidance or _guidance()
 
-    canonical = (llm_result.canonical_name or "").strip() or query.strip()
+    canonical = (llm_result.canonical_name or "").strip()
+    if not canonical:
+        canonical = f"{brand} {model}".strip() or query.strip()
 
     product = ProductResolution(
         raw_query=query,

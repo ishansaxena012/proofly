@@ -40,6 +40,29 @@ class ExtractedEvidence(BaseModel):
     text: str
 
 
+class AIBackupResearchDossier(BaseModel):
+    title: str = Field(default="", description="Title of the research dossier or topic")
+    source_type: str = Field(
+        default="PROFESSIONAL_REVIEW",
+        description="OFFICIAL_DOC, PROFESSIONAL_REVIEW, or USER_EXPERIENCE",
+    )
+    content: str = Field(
+        default="",
+        description="In-depth, multi-paragraph factual research text covering specifications, evaluations, testing, or user feedback",
+    )
+    key_findings: list[str] = Field(
+        default_factory=list,
+        description="Discrete facts or findings extracted from this dossier",
+    )
+
+
+class AIBackupResearchResult(BaseModel):
+    dossiers: list[AIBackupResearchDossier] = Field(
+        default_factory=list,
+        description="List of detailed research dossiers covering specs, expert reviews, and user experiences",
+    )
+
+
 class EvidenceExtractionResult(BaseModel):
     items: list[ExtractedEvidence] = Field(default_factory=list)
 

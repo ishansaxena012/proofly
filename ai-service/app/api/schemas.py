@@ -25,6 +25,14 @@ class ExecuteResponse(ApiModel):
     status: str
 
 
+class BatchExecuteRequest(ApiModel):
+    jobs: list[ExecuteRequest] = Field(default_factory=list)
+
+
+class BatchExecuteResponse(ApiModel):
+    jobs: list[ExecuteResponse] = Field(default_factory=list)
+
+
 class FollowupEvidence(ApiModel):
     id: str
     text: str

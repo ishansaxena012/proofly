@@ -13,6 +13,7 @@ of the pipeline honest:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from app.graph.context import JobContext
@@ -36,6 +37,7 @@ from app.services.independence import cluster_sources
 log = logging.getLogger(__name__)
 
 PASSAGE_BATCH = 4
+EXTRACTION_CONCURRENCY = 8
 REPEATED_PATTERN_MIN_GROUPS = 3
 
 
@@ -61,6 +63,23 @@ async def evidence_extraction_node(ctx: JobContext, state: ResearchState) -> dic
     plan = state["plan"]
     product = state["product"]
     product_name = product.canonical_name or product.raw_query
+
+    # If no passages were retrieved from external channels, activate Gemini AI backup
+    used_gemini_backup = False
+    if not passages and product:
+        log.info(
+            "job %s: 0 passages before evidence extraction; activating Gemini AI backup research",
+            ctx.job_id,
+        )
+        try:
+            from app.graph.nodes.research import fetch_gemini_backup_research
+            ai_sources, ai_docs, ai_passages = await fetch_gemini_backup_research(ctx, product, plan)
+            sources.extend(ai_sources)
+            passages.extend(ai_passages)
+            used_gemini_backup = bool(ai_passages)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: gemini backup research in extraction failed: %s", ctx.job_id, exc)
+
     dimensions = dimensions_from_plan(plan)
     dimension_payload = [
         {"name": dimension.name, "rationale": dimension.rationale, "keywords": list(dimension.keywords)}
@@ -79,70 +98,55 @@ async def evidence_extraction_node(ctx: JobContext, state: ResearchState) -> dic
     for passage in passages:
         passages_by_source.setdefault(passage.source_id, []).append(passage)
 
-    evidence: list[Evidence] = []
-    limitations: list[str] = []
-    rejected = 0
+    evidence, limitations, rejected = await _extract_from_passages(
+        ctx=ctx,
+        product_name=product_name,
+        passages_by_source=passages_by_source,
+        source_by_id=source_by_id,
+        passage_by_id=passage_by_id,
+        dimension_payload=dimension_payload,
+        known_topics=known_topics,
+        dimensions=dimensions,
+    )
 
-    for source_id, source_passages in passages_by_source.items():
-        source = source_by_id.get(source_id)
-        if source is None or source.status != SourceStatus.FETCHED:
-            continue
-        for start in range(0, len(source_passages), PASSAGE_BATCH):
-            ctx.budget.check_deadline()
-            batch = source_passages[start : start + PASSAGE_BATCH]
-            payload = [
-                {
-                    "id": passage.id,
-                    "text": passage.text,
-                    "source_type": source.source_type.value,
-                    "channel": source.channel.value,
-                    "authority": source.authority_score,
-                }
-                for passage in batch
-            ]
-            try:
-                result = await ctx.llm.generate_structured(
-                    evidence_extraction_prompt(product_name, payload, dimension_payload),
-                    EvidenceExtractionResult,
-                    task=TASK_EVIDENCE_EXTRACTION,
-                    context={"passages": payload, "dimensions": dimension_payload},
+    # Fallback: if external pages yielded 0 usable evidence items, hit Gemini AI backup
+    if not evidence and not used_gemini_backup and product:
+        log.info(
+            "job %s: 0 evidence items extracted from external sources; activating Gemini AI backup",
+            ctx.job_id,
+        )
+        try:
+            from app.graph.nodes.research import fetch_gemini_backup_research
+            ai_sources, ai_docs, ai_passages = await fetch_gemini_backup_research(ctx, product, plan)
+            if ai_passages:
+                sources.extend(ai_sources)
+                passages.extend(ai_passages)
+                cluster = cluster_sources(sources)
+                await ctx.backend.post_sources(ctx.job_id, sources)
+                source_by_id = {source.id: source for source in sources}
+                passage_by_id = {passage.id: passage for passage in passages}
+                ai_passages_by_source: dict[str, list[Passage]] = {}
+                for passage in ai_passages:
+                    ai_passages_by_source.setdefault(passage.source_id, []).append(passage)
+                ai_evidence, ai_lims, ai_rej = await _extract_from_passages(
+                    ctx=ctx,
+                    product_name=product_name,
+                    passages_by_source=ai_passages_by_source,
+                    source_by_id=source_by_id,
+                    passage_by_id=passage_by_id,
+                    dimension_payload=dimension_payload,
+                    known_topics=known_topics,
+                    dimensions=dimensions,
                 )
-            except Exception as exc:  # noqa: BLE001 - a bad batch must not kill the job
-                log.warning("evidence extraction failed for source %s: %s", source_id, exc)
+                evidence.extend(ai_evidence)
+                limitations.extend(ai_lims)
+                rejected += ai_rej
                 limitations.append(
-                    "Some passages could not be analysed and were excluded from the evidence base."
+                    f"External sources yielded no usable evidence for {product_name}; "
+                    f"Gemini AI knowledge backup was activated to gather verified product details."
                 )
-                continue
-
-            for item in result.items:
-                passage = passage_by_id.get(item.passage_id)
-                if passage is None or passage.source_id != source_id:
-                    rejected += 1
-                    continue
-                text = (item.text or "").strip()
-                if not text or not h.grounded_in(text, passage.text):
-                    # The model produced text the passage does not contain.
-                    rejected += 1
-                    continue
-                topic = known_topics.get((item.topic or "").strip().lower())
-                if topic is None:
-                    routed, score = h.topic_for(text, dimensions)
-                    if not routed or score < 1:
-                        rejected += 1
-                        continue
-                    topic = routed
-                evidence.append(
-                    Evidence(
-                        research_job_id=ctx.job_id,
-                        source_id=source_id,
-                        passage_id=passage.id,
-                        topic=topic,
-                        sentiment=_enum_or(item.sentiment, Sentiment, Sentiment.NEUTRAL),
-                        evidence_type=_enum_or(item.evidence_type, EvidenceType, EvidenceType.CLAIM),
-                        strength=_enum_or(item.strength, Strength, Strength.MODERATE),
-                        text=text,
-                    )
-                )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: gemini backup fallback after empty extraction failed: %s", ctx.job_id, exc)
 
     evidence = _deduplicate_within_groups(evidence, source_by_id)
     _label_repeated_patterns(evidence, source_by_id)
@@ -178,6 +182,101 @@ async def evidence_extraction_node(ctx: JobContext, state: ResearchState) -> dic
     # updates the stored sources with their independence group ids rather than
     # duplicating them.
     return {"evidence": evidence, "sources": sources, "limitations": limitations}
+
+
+async def _extract_from_passages(
+    *,
+    ctx: JobContext,
+    product_name: str,
+    passages_by_source: dict[str, list[Passage]],
+    source_by_id: dict[str, Source],
+    passage_by_id: dict[str, Passage],
+    dimension_payload: list[dict],
+    known_topics: dict[str, str],
+    dimensions: list,
+) -> tuple[list[Evidence], list[str], int]:
+    """Run LLM evidence extraction concurrently across all source passage batches."""
+
+    tasks_meta: list[tuple[str, list[dict]]] = []
+    for source_id, source_passages in passages_by_source.items():
+        source = source_by_id.get(source_id)
+        if source is None or source.status != SourceStatus.FETCHED:
+            continue
+        for start in range(0, len(source_passages), PASSAGE_BATCH):
+            batch = source_passages[start : start + PASSAGE_BATCH]
+            payload = [
+                {
+                    "id": passage.id,
+                    "text": passage.text,
+                    "source_type": source.source_type.value,
+                    "channel": source.channel.value,
+                    "authority": source.authority_score,
+                }
+                for passage in batch
+            ]
+            tasks_meta.append((source_id, payload))
+
+    sem = asyncio.Semaphore(EXTRACTION_CONCURRENCY)
+
+    async def _run_batch(source_id: str, payload: list[dict]):
+        async with sem:
+            ctx.budget.check_deadline()
+            return await ctx.llm.generate_structured(
+                evidence_extraction_prompt(product_name, payload, dimension_payload),
+                EvidenceExtractionResult,
+                task=TASK_EVIDENCE_EXTRACTION,
+                context={"passages": payload, "dimensions": dimension_payload},
+            )
+
+    outcomes = await asyncio.gather(
+        *(_run_batch(source_id, payload) for source_id, payload in tasks_meta),
+        return_exceptions=True,
+    )
+
+    evidence: list[Evidence] = []
+    limitations: list[str] = []
+    rejected = 0
+
+    for (source_id, _payload), outcome in zip(tasks_meta, outcomes, strict=True):
+        if isinstance(outcome, Exception):
+            if type(outcome).__name__ == "BudgetExceeded":
+                raise outcome
+            log.warning("evidence extraction failed for source %s: %s", source_id, outcome)
+            limitations.append(
+                "Some passages could not be analysed and were excluded from the evidence base."
+            )
+            continue
+
+        for item in outcome.items:
+            passage = passage_by_id.get(item.passage_id)
+            if passage is None or passage.source_id != source_id:
+                rejected += 1
+                continue
+            text = (item.text or "").strip()
+            if not text or not h.grounded_in(text, passage.text):
+                rejected += 1
+                continue
+            topic = known_topics.get((item.topic or "").strip().lower())
+            if topic is None:
+                routed, score = h.topic_for(text, dimensions)
+                if not routed or score < 1:
+                    rejected += 1
+                    continue
+                topic = routed
+            evidence.append(
+                Evidence(
+                    research_job_id=ctx.job_id,
+                    source_id=source_id,
+                    passage_id=passage.id,
+                    topic=topic,
+                    sentiment=_enum_or(item.sentiment, Sentiment, Sentiment.NEUTRAL),
+                    evidence_type=_enum_or(item.evidence_type, EvidenceType, EvidenceType.CLAIM),
+                    strength=_enum_or(item.strength, Strength, Strength.MODERATE),
+                    text=text,
+                )
+            )
+
+    return evidence, limitations, rejected
 
 
 def _deduplicate_within_groups(

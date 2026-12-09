@@ -86,6 +86,7 @@ class StaleResearchJobReaperTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void onlyEverConsidersLiveStatuses() {
         when(jobs.findByStatusIn(any())).thenReturn(List.of());
 

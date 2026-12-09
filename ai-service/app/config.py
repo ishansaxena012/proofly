@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     youtube_api_key: str = ""
 
     # ── Demo / mock mode ────────────────────────────────────────────────────
-    demo_mode: bool = True
+    demo_mode: bool = False
 
     # ── Cost / safety limits (hard caps, enforced in the graph) ─────────────
     research_max_queries_per_channel: int = 5
@@ -54,7 +54,7 @@ class Settings(BaseSettings):
     research_max_document_tokens: int = 200_000
     research_max_llm_calls: int = 60
     research_max_duration_seconds: int = 600
-    research_max_concurrent_jobs: int = 3
+    research_max_concurrent_jobs: int = 6
 
     # ── Internal service-to-service auth ────────────────────────────────────
     internal_api_key: str = "dev-internal-key-change-me"

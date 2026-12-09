@@ -10,6 +10,7 @@ condition that separates them. Nothing is resolved by majority vote.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 
@@ -44,6 +45,7 @@ from app.services.heuristics import dominant_qualifiers
 log = logging.getLogger(__name__)
 
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)?")
+CLAIM_CONCURRENCY = 6
 
 
 def _numbers(text: str) -> set[str]:
@@ -125,79 +127,89 @@ async def claim_generation_node(ctx: JobContext, state: ResearchState) -> dict:
     conflicts: list[Conflict] = []
     limitations: list[str] = []
 
-    for topic in sorted(by_topic):
-        ctx.budget.check_deadline()
-        topic_evidence = by_topic[topic]
-        payload = _evidence_payload(topic_evidence, source_by_id)
-        valid_ids = {item["id"] for item in payload}
+    topics = sorted(by_topic)
+    sem = asyncio.Semaphore(CLAIM_CONCURRENCY)
 
-        try:
-            result = await ctx.llm.generate_structured(
-                claim_generation_prompt(product_name, topic, payload),
-                ClaimGenerationResult,
-                task=TASK_CLAIM_GENERATION,
-                context={"topic": topic, "evidence": payload, "product": product_name},
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.warning("claim generation failed for topic %s: %s", topic, exc)
-            result = await fallback_llm.generate_structured(
-                "", ClaimGenerationResult, task=TASK_CLAIM_GENERATION,
-                context={"topic": topic, "evidence": payload, "product": product_name},
-            )
+    async def _process_topic(topic: str) -> tuple[list[Claim], Conflict | None, list[str]]:
+        async with sem:
+            ctx.budget.check_deadline()
+            topic_evidence = by_topic[topic]
+            payload = _evidence_payload(topic_evidence, source_by_id)
+            valid_ids = {item["id"] for item in payload}
 
-        generated = list(result.claims)
-        accepted_any = False
-        for candidate in generated:
-            statement = (candidate.statement or "").strip()
-            if not statement:
-                continue
-            supporting_ids = [i for i in candidate.supporting_evidence_ids if i in valid_ids]
-            contradicting_ids = [i for i in candidate.contradicting_evidence_ids if i in valid_ids]
-            context_ids = [i for i in candidate.contextualizing_evidence_ids if i in valid_ids]
-
-            cited_text = " ".join(
-                evidence_by_id[i].text for i in supporting_ids + contradicting_ids + context_ids
-            )
-            if not _numbers(statement) <= _numbers(cited_text):
-                # A number appears in the claim that no cited evidence contains.
-                log.info("rejecting claim with ungrounded numbers on topic %s", topic)
-                continue
-
-            links = [
-                ClaimEvidenceLink(evidence_id=i, relationship=Relationship.SUPPORTS)
-                for i in supporting_ids
-            ]
-            links += [
-                ClaimEvidenceLink(evidence_id=i, relationship=Relationship.CONTRADICTS)
-                for i in contradicting_ids
-            ]
-            links += [
-                ClaimEvidenceLink(evidence_id=i, relationship=Relationship.CONTEXTUALIZES)
-                for i in context_ids
-            ]
-            if not links:
-                continue
-
-            supporting = [evidence_by_id[i] for i in supporting_ids]
-            contradicting = [evidence_by_id[i] for i in contradicting_ids]
-            claims.append(
-                Claim(
-                    research_job_id=ctx.job_id,
-                    topic=topic,
-                    statement=statement,
-                    status=_initial_status(supporting, contradicting, source_by_id),
-                    confidence=0.0,
-                    links=links,
+            try:
+                result = await ctx.llm.generate_structured(
+                    claim_generation_prompt(product_name, topic, payload),
+                    ClaimGenerationResult,
+                    task=TASK_CLAIM_GENERATION,
+                    context={"topic": topic, "evidence": payload, "product": product_name},
                 )
-            )
-            accepted_any = True
+            except Exception as exc:  # noqa: BLE001
+                log.warning("claim generation failed for topic %s: %s", topic, exc)
+                result = await fallback_llm.generate_structured(
+                    "", ClaimGenerationResult, task=TASK_CLAIM_GENERATION,
+                    context={"topic": topic, "evidence": payload, "product": product_name},
+                )
 
-        if not accepted_any:
-            limitations.append(
-                f"No usable claim could be generated for '{topic}'; its evidence is still listed."
-            )
+            topic_claims: list[Claim] = []
+            topic_limitations: list[str] = []
+            accepted_any = False
+            for candidate in result.claims:
+                statement = (candidate.statement or "").strip()
+                if not statement:
+                    continue
+                supporting_ids = [i for i in candidate.supporting_evidence_ids if i in valid_ids]
+                contradicting_ids = [i for i in candidate.contradicting_evidence_ids if i in valid_ids]
+                context_ids = [i for i in candidate.contextualizing_evidence_ids if i in valid_ids]
 
-        conflict = await _detect_conflict(ctx, topic, topic_evidence, source_by_id)
+                cited_text = " ".join(
+                    evidence_by_id[i].text for i in supporting_ids + contradicting_ids + context_ids
+                )
+                if not _numbers(statement) <= _numbers(cited_text):
+                    log.info("rejecting claim with ungrounded numbers on topic %s", topic)
+                    continue
+
+                links = [
+                    ClaimEvidenceLink(evidence_id=i, relationship=Relationship.SUPPORTS)
+                    for i in supporting_ids
+                ]
+                links += [
+                    ClaimEvidenceLink(evidence_id=i, relationship=Relationship.CONTRADICTS)
+                    for i in contradicting_ids
+                ]
+                links += [
+                    ClaimEvidenceLink(evidence_id=i, relationship=Relationship.CONTEXTUALIZES)
+                    for i in context_ids
+                ]
+                if not links:
+                    continue
+
+                supporting = [evidence_by_id[i] for i in supporting_ids]
+                contradicting = [evidence_by_id[i] for i in contradicting_ids]
+                topic_claims.append(
+                    Claim(
+                        research_job_id=ctx.job_id,
+                        topic=topic,
+                        statement=statement,
+                        status=_initial_status(supporting, contradicting, source_by_id),
+                        confidence=0.0,
+                        links=links,
+                    )
+                )
+                accepted_any = True
+
+            if not accepted_any:
+                topic_limitations.append(
+                    f"No usable claim could be generated for '{topic}'; its evidence is still listed."
+                )
+
+            conflict = await _detect_conflict(ctx, topic, topic_evidence, source_by_id)
+            return topic_claims, conflict, topic_limitations
+
+    topic_results = await asyncio.gather(*(_process_topic(topic) for topic in topics))
+    for topic_claims, conflict, topic_limitations in topic_results:
+        claims.extend(topic_claims)
+        limitations.extend(topic_limitations)
         if conflict is not None:
             conflicts.append(conflict)
 

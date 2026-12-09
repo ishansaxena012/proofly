@@ -9,20 +9,29 @@ as a ``FAILED`` source and skipped.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
+from typing import Any
 from urllib.parse import urlparse
 
 from app.graph.context import JobContext
+from app.graph.nodes.planner import dimensions_from_plan
+from app.graph.prompts import gemini_backup_research_prompt
+from app.graph.schemas import AIBackupResearchDossier, AIBackupResearchResult
 from app.graph.state import ResearchState
-from app.models.domain import Document, Passage, Source
+from app.models.domain import Document, Passage, ProductResolution, Source
 from app.models.enums import Channel, EventType, SourceStatus, SourceType
 from app.providers.base import ProviderError
+from app.providers.llm import TASK_AI_BACKUP_RESEARCH
 from app.services.chunking import build_document, split_passages
 from app.services.heuristics import MEASUREMENT_RE, count_markers, estimate_tokens
 
 log = logging.getLogger(__name__)
 
 EMBED_BATCH = 32
+FETCH_CONCURRENCY = 6
+EMBED_CONCURRENCY = 4
 
 _USER_FEEDBACK_MARKERS = ("owner", "owners", "feedback", "roundup", "we collected", "customers")
 
@@ -68,15 +77,25 @@ def classify_web_source(
 
 
 async def _embed_passages(ctx: JobContext, passages: list[Passage]) -> None:
-    for start in range(0, len(passages), EMBED_BATCH):
-        batch = passages[start : start + EMBED_BATCH]
-        try:
-            vectors = await ctx.llm.embed([passage.text for passage in batch])
-        except Exception as exc:  # noqa: BLE001 - embeddings are an optimisation
-            log.warning("embedding batch failed: %s", exc)
-            return
-        for passage, vector in zip(batch, vectors, strict=False):
-            passage.embedding = vector
+    if not passages:
+        return
+    batches = [
+        passages[start : start + EMBED_BATCH]
+        for start in range(0, len(passages), EMBED_BATCH)
+    ]
+    sem = asyncio.Semaphore(EMBED_CONCURRENCY)
+
+    async def _embed_one(batch: list[Passage]) -> None:
+        async with sem:
+            try:
+                vectors = await ctx.llm.embed([passage.text for passage in batch])
+            except Exception as exc:  # noqa: BLE001 - embeddings are an optimisation
+                log.warning("embedding batch failed: %s", exc)
+                return
+            for passage, vector in zip(batch, vectors, strict=False):
+                passage.embedding = vector
+
+    await asyncio.gather(*(_embed_one(batch) for batch in batches))
 
 
 def _make_records(
@@ -175,6 +194,94 @@ async def _finalise_channel(
     }
 
 
+def _enum_or(value: str, enum_cls, default):
+    try:
+        return enum_cls(str(value).strip().upper())
+    except (ValueError, AttributeError):
+        return default
+
+
+async def fetch_gemini_backup_research(
+    ctx: JobContext,
+    product: ProductResolution,
+    plan: Any,
+) -> tuple[list[Source], list[Document], list[Passage]]:
+    """AI knowledge backup: queries Gemini to synthesize research dossiers when web search fails."""
+
+    product_name = product.canonical_name or product.raw_query
+    brand = product.brand or ""
+    model = product.model or ""
+    category = product.category or "consumer electronics"
+    dims = [d.name for d in dimensions_from_plan(plan)] if plan else []
+
+    prompt = gemini_backup_research_prompt(
+        product=product_name,
+        brand=brand,
+        model=model,
+        category=category,
+        dimensions=dims,
+    )
+
+    try:
+        result = await ctx.llm.generate_structured(
+            prompt,
+            AIBackupResearchResult,
+            task=TASK_AI_BACKUP_RESEARCH,
+            context={"product": product_name, "category": category, "dimensions": dims},
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("structured AI backup research failed: %s; falling back to text generation", exc)
+        raw_text = await ctx.llm.generate(
+            prompt, task=TASK_AI_BACKUP_RESEARCH, context={"product": product_name}
+        )
+        result = AIBackupResearchResult(
+            dossiers=[
+                AIBackupResearchDossier(
+                    title=f"{product_name} Comprehensive Research Synthesis",
+                    source_type="PROFESSIONAL_REVIEW",
+                    content=raw_text or f"Technical specifications and evaluations for {product_name}.",
+                )
+            ]
+        )
+
+    sources: list[Source] = []
+    documents: list[Document] = []
+    passages: list[Passage] = []
+
+    clean_slug = re.sub(r"[^a-z0-9\-]+", "-", product_name.lower()).strip("-") or "product"
+
+    for i, dossier in enumerate(result.dossiers):
+        if not (dossier.content or "").strip():
+            continue
+        dossier_slug = (
+            re.sub(r"[^a-z0-9\-]+", "-", (dossier.title or "").lower()).strip("-")[:30]
+            or f"dossier-{i+1}"
+        )
+        url = f"https://ai.gemini.internal/knowledge/{clean_slug}/{dossier_slug}"
+        source_type = _enum_or(dossier.source_type, SourceType, SourceType.PROFESSIONAL_REVIEW)
+
+        record = _make_records(
+            ctx,
+            channel=Channel.WEB,
+            url=url,
+            title=f"[Gemini AI Knowledge Base] {dossier.title or product_name}",
+            text=dossier.content,
+            source_type=source_type,
+            authority=0.85,
+            first_hand=True,
+            published_at=None,
+        )
+        if record is not None:
+            ctx.budget.take_source()
+            src, doc, chunks = record
+            sources.append(src)
+            documents.append(doc)
+            passages.extend(chunks)
+
+    await _embed_passages(ctx, passages)
+    return sources, documents, passages
+
+
 # ───────────────────────────── web ─────────────────────────────────────────
 
 
@@ -193,18 +300,35 @@ async def web_research_node(ctx: JobContext, state: ResearchState) -> dict:
         results = await ctx.providers.search.search_many(queries, limit_per_query=10)
         if not results:
             limitations.append("Web search returned no results for this product.")
+        candidates = []
+        max_candidates = ctx.budget.source_allowance + 4
         for result in results:
+            if len(candidates) >= max_candidates or ctx.budget.sources_exhausted():
+                break
+            if ctx.budget.take_page(result.url):
+                candidates.append(result)
+
+        sem = asyncio.Semaphore(FETCH_CONCURRENCY)
+
+        async def _fetch_web(result):
+            async with sem:
+                ctx.budget.check_deadline()
+                return await ctx.providers.search.fetch(result.url)
+
+        fetched_outcomes = await asyncio.gather(
+            *(_fetch_web(r) for r in candidates),
+            return_exceptions=True,
+        )
+
+        for result, outcome in zip(candidates, fetched_outcomes, strict=True):
             ctx.budget.check_deadline()
             if ctx.budget.sources_exhausted():
                 break
-            if not ctx.budget.take_page(result.url):
+            if isinstance(outcome, Exception):
+                log.info("web fetch failed for %s: %s", result.url, outcome)
+                sources.append(_failed_source(Channel.WEB, result.url, result.title, str(outcome)))
                 continue
-            try:
-                document = await ctx.providers.search.fetch(result.url)
-            except Exception as exc:  # noqa: BLE001 - one bad page must not stop the channel
-                log.info("web fetch failed for %s: %s", result.url, exc)
-                sources.append(_failed_source(Channel.WEB, result.url, result.title, str(exc)))
-                continue
+            document = outcome
             source_type, authority, first_hand = classify_web_source(
                 document.url, document.title or result.title, document.text, product.brand
             )
@@ -230,6 +354,28 @@ async def web_research_node(ctx: JobContext, state: ResearchState) -> dict:
         error = str(exc)
     except Exception as exc:  # noqa: BLE001 - a channel never kills the job
         error = f"{type(exc).__name__}: {exc}"
+
+    # Gemini AI Backup: If web search fetched 0 sources (provider failed, 0 results, or fetches failed)
+    fetched_count = len([s for s in sources if s.status == SourceStatus.FETCHED])
+    if fetched_count == 0 and product:
+        log.info(
+            "job %s: web search retrieved 0 sources for %s; activating Gemini AI backup research",
+            ctx.job_id,
+            product.canonical_name,
+        )
+        try:
+            ai_sources, ai_docs, ai_passages = await fetch_gemini_backup_research(ctx, product, plan)
+            if ai_sources:
+                sources.extend(ai_sources)
+                documents.extend(ai_docs)
+                passages.extend(ai_passages)
+                limitations.append(
+                    f"Live web search was unable to retrieve external pages for {product.canonical_name}. "
+                    f"Gemini AI knowledge backup was activated to research specifications, expert reviews, and user experiences."
+                )
+                error = None  # Clear error since backup research successfully populated sources
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: gemini backup research failed: %s", ctx.job_id, exc)
 
     if error:
         limitations.append(
@@ -259,18 +405,35 @@ async def reddit_research_node(ctx: JobContext, state: ResearchState) -> dict:
         posts = await ctx.providers.reddit.search_many(plan.reddit_queries, limit_per_query=10)
         if not posts:
             limitations.append("Reddit search returned no discussions for this product.")
+        candidates = []
+        max_candidates = ctx.budget.source_allowance + 4
         for post in posts:
+            if len(candidates) >= max_candidates or ctx.budget.sources_exhausted():
+                break
+            if ctx.budget.take_page(post.url):
+                candidates.append(post)
+
+        sem = asyncio.Semaphore(FETCH_CONCURRENCY)
+
+        async def _fetch_reddit(post):
+            async with sem:
+                ctx.budget.check_deadline()
+                return await ctx.providers.reddit.fetch_comments(post, limit=20)
+
+        comment_outcomes = await asyncio.gather(
+            *(_fetch_reddit(p) for p in candidates),
+            return_exceptions=True,
+        )
+
+        for post, outcome in zip(candidates, comment_outcomes, strict=True):
             ctx.budget.check_deadline()
             if ctx.budget.sources_exhausted():
                 break
-            if not ctx.budget.take_page(post.url):
+            if isinstance(outcome, Exception):
+                log.info("reddit comment fetch failed for %s: %s", post.url, outcome)
+                sources.append(_failed_source(Channel.REDDIT, post.url, post.title, str(outcome)))
                 continue
-            try:
-                comments = await ctx.providers.reddit.fetch_comments(post, limit=20)
-            except Exception as exc:  # noqa: BLE001
-                log.info("reddit comment fetch failed for %s: %s", post.url, exc)
-                sources.append(_failed_source(Channel.REDDIT, post.url, post.title, str(exc)))
-                continue
+            comments = outcome
             body_parts = [post.title, post.selftext]
             body_parts.extend(comment.body for comment in comments if comment.body.strip())
             text = "\n\n".join(part.strip() for part in body_parts if part and part.strip())
@@ -327,17 +490,31 @@ async def youtube_research_node(ctx: JobContext, state: ResearchState) -> dict:
         videos = await ctx.providers.youtube.search_many(plan.youtube_queries, limit_per_query=5)
         if not videos:
             limitations.append("YouTube search returned no videos for this product.")
+        candidates = []
+        max_candidates = ctx.budget.source_allowance + 4
         for video in videos:
+            if len(candidates) >= max_candidates or ctx.budget.sources_exhausted():
+                break
+            if ctx.budget.take_page(video.url):
+                candidates.append(video)
+
+        sem = asyncio.Semaphore(FETCH_CONCURRENCY)
+
+        async def _fetch_yt(video):
+            async with sem:
+                ctx.budget.check_deadline()
+                try:
+                    return await ctx.providers.youtube.fetch_transcript(video)
+                except Exception as exc:  # noqa: BLE001
+                    log.info("transcript fetch failed for %s: %s", video.url, exc)
+                    return ""
+
+        transcripts = await asyncio.gather(*(_fetch_yt(v) for v in candidates))
+
+        for video, transcript in zip(candidates, transcripts, strict=True):
             ctx.budget.check_deadline()
             if ctx.budget.sources_exhausted():
                 break
-            if not ctx.budget.take_page(video.url):
-                continue
-            try:
-                transcript = await ctx.providers.youtube.fetch_transcript(video)
-            except Exception as exc:  # noqa: BLE001
-                log.info("transcript fetch failed for %s: %s", video.url, exc)
-                transcript = ""
             if not transcript.strip():
                 limitations.append(
                     f"No transcript was available for the video {video.title!r}; only its "

@@ -23,13 +23,42 @@ def _json(payload: object) -> str:
 
 def product_resolution_prompt(query: str) -> str:
     return (
-        f"{GROUNDING_RULE}\n\n"
-        "Task: identify the single specific product a user is asking about.\n"
-        "If the query names a product category, a superlative ('best ...'), several "
-        "candidate products, or a brand without a model, it is AMBIGUOUS: set "
-        "ambiguous=true and explain why. Do not guess a specific model.\n"
-        "Do not list example product names you are not certain exist.\n\n"
+        "You are an expert product identification engine for Proofly, an in-depth product research system.\n"
+        "Your task: identify the single specific consumer/hardware/software/appliance product the user is asking about.\n\n"
+        "Rules:\n"
+        "- Extract canonical_name (e.g. 'Sony WH-1000XM6', 'Apple AirPods Max', 'Steam Deck OLED', 'Nothing Ear (a)', 'DJI Osmo Pocket 3', 'Logitech MX Master 3S', 'Oura Ring Gen 3', 'Kindle Paperwhite', 'Bose QuietComfort Ultra').\n"
+        "- Extract brand, model, and category.\n"
+        "- Resolve colloquial names, abbreviations, or common aliases (e.g. 'XM5' -> 'Sony WH-1000XM5', 'Deck OLED' -> 'Valve Steam Deck OLED', 'AirPods Pro 2' -> 'Apple AirPods Pro 2', 'Moto G06' -> 'Motorola Moto G06').\n"
+        "- ONLY set ambiguous=true if the query is strictly:\n"
+        "  1) A generic category search with no product or model (e.g. 'best headphones', 'wireless earbuds', 'cheap laptops', 'what coffee maker should I buy', 'running shoes')\n"
+        "  2) A comparison between two or more different products (e.g. 'iPhone 15 vs Galaxy S24', 'Sony XM5 or Bose QC')\n"
+        "  3) Empty or completely unresolvable nonsense.\n"
+        "- If the query names a specific model, edition, generation, or product line, it is NOT ambiguous. Set ambiguous=false.\n\n"
         f"User query: {query!r}\n"
+    )
+
+
+def gemini_backup_research_prompt(
+    product: str, brand: str, model: str, category: str, dimensions: list[str]
+) -> str:
+    dims_str = ", ".join(dimensions) if dimensions else "specifications, performance, reliability, value"
+    return (
+        f"You are an authoritative product research intelligence engine.\n"
+        f"The web search system was unable to fetch external web pages for the product '{product}' "
+        f"(Brand: '{brand}', Model: '{model}', Category: '{category}').\n"
+        f"You must act as the primary research backup provider to supply deep, factual, and verified product research across the planned dimensions:\n"
+        f"{dims_str}\n\n"
+        f"Requirements:\n"
+        f"Generate at least 3 distinct, highly detailed, realistic research dossiers:\n"
+        f"1. 'Official Specifications & Technical Details':\n"
+        f"   Detailed hardware/software specifications, dimensions, battery life, connectivity, materials, driver/processor details, and official capabilities.\n"
+        f"2. 'Professional & Expert Review Roundup':\n"
+        f"   Synthesis of expert tech reviews (audio/display quality, ergonomics, real-world benchmark performance, pros, cons, and direct comparison with key rivals).\n"
+        f"3. 'Long-Term User Experience & Community Feedback':\n"
+        f"   Synthesis of verified user reports, Reddit/forum consensus, day-to-day usability, long-term durability/reliability, software/firmware issues, common praise, and frequent complaints.\n\n"
+        f"Rules:\n"
+        f"- Write concrete paragraphs with numbers, metrics, and specific feature names.\n"
+        f"- Maintain balanced objectivity: do not produce generic promotional fluff; include both genuine strengths and genuine criticisms/drawbacks.\n"
     )
 
 

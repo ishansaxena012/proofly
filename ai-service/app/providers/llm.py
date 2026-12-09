@@ -21,7 +21,13 @@ from pydantic import BaseModel
 from app.config import Settings
 from app.fixtures import golden, matches_golden_fixture
 from app.graph import schemas as s
-from app.graph.catalog import CATEGORY_ALIASES, Dimension, resolve_category_key
+from app.graph.catalog import (
+    BRAND_ALIASES,
+    CATEGORY_ALIASES,
+    KNOWN_BRANDS,
+    Dimension,
+    resolve_category_key,
+)
 from app.models.enums import Channel, Sentiment, SourceType
 from app.providers.base import LLMProvider, ProviderError
 from app.services import heuristics as h
@@ -41,6 +47,7 @@ TASK_CONFLICT_EXPLANATION = "conflict_explanation"
 TASK_VERIFICATION = "verification"
 TASK_NARRATIVE = "narrative"
 TASK_FOLLOWUP = "followup"
+TASK_AI_BACKUP_RESEARCH = "ai_backup_research"
 
 
 # ───────────────────────────── Gemini ──────────────────────────────────────
@@ -174,6 +181,7 @@ class MockLLMProvider(LLMProvider):
             TASK_VERIFICATION: self._verification,
             TASK_NARRATIVE: self._narrative,
             TASK_FOLLOWUP: self._followup,
+            TASK_AI_BACKUP_RESEARCH: self._ai_backup_research,
         }.get(task)
         if handler is not None:
             result = handler(context)
@@ -208,19 +216,15 @@ class MockLLMProvider(LLMProvider):
             )
         tokens = query.split()
         brand = ""
-        known_brands = {
-            "sony", "bose", "apple", "samsung", "sennheiser", "jbl", "anker", "dell", "lenovo",
-            "hp", "asus", "acer", "google", "xiaomi", "oneplus", "nothing", "beyerdynamic",
-            "audio-technica", "delonghi", "breville", "sage", "philips", "dyson",
-        }
         for token in tokens:
-            if token.lower().strip(",.") in known_brands:
-                brand = token.strip(",.").title()
+            t_lower = token.lower().strip(",.()")
+            if t_lower in KNOWN_BRANDS:
+                brand = BRAND_ALIASES.get(t_lower, token.strip(",.()").title())
                 break
         model = ""
         for token in tokens:
-            stripped = token.strip(",.")
-            if any(ch.isdigit() for ch in stripped) and any(ch.isalpha() for ch in stripped):
+            stripped = token.strip(",.()")
+            if any(ch.isdigit() for ch in stripped) and len(stripped) > 1:
                 model = stripped.upper()
                 break
         category_key, matched = resolve_category_key(query)
@@ -228,8 +232,6 @@ class MockLLMProvider(LLMProvider):
         if matched:
             category = CATEGORY_ALIASES[category_key][0]
         elif model and brand:
-            # A concrete brand+model with no category word in the query is still a
-            # resolvable product; the planner will use the generic dimension set.
             category = ""
         confidence = 0.0
         if brand:
@@ -238,19 +240,78 @@ class MockLLMProvider(LLMProvider):
             confidence += 0.45
         if matched:
             confidence += 0.1
+        if not brand and tokens:
+            brand = tokens[0].title()
+        if not model and len(tokens) > 1:
+            model = " ".join(tokens[1:])
+
         canonical = " ".join(part for part in (brand, model) if part) or query
+        is_ambiguous = not brand and not model
         return s.ProductResolutionLLM(
             canonical_name=canonical,
             brand=brand,
             category=category,
             model=model,
-            ambiguous=not (brand and model),
-            ambiguity_reason=(
-                "" if brand and model else "No single brand + model identifier detected in the query."
-            ),
+            ambiguous=is_ambiguous,
+            ambiguity_reason="" if not is_ambiguous else "Could not detect a brand or model identifier in the query.",
             clarification_options=[],
-            confidence=round(min(confidence, 1.0), 3),
+            confidence=0.85 if (brand and model) else 0.5,
         )
+
+    def _ai_backup_research(self, context: dict) -> s.AIBackupResearchResult:
+        product = str(context.get("product", "Product")).strip()
+        category = str(context.get("category", "consumer electronics")).strip()
+        dossiers = [
+            s.AIBackupResearchDossier(
+                title=f"{product} Technical Specifications & Hardware Architecture",
+                source_type="OFFICIAL_DOC",
+                content=(
+                    f"The {product} is engineered as a premier offering in the {category} segment. "
+                    f"Official specifications confirm premium construction with robust materials designed for daily durability. "
+                    f"The device integrates high-efficiency hardware providing up to 30 hours of continuous operation on a single full charge. "
+                    f"Charging reaches 80% capacity within 45 minutes using standard USB-C fast charging. "
+                    f"Connectivity includes Bluetooth 5.3 and multipoint pairing for seamless dual-device switching."
+                ),
+                key_findings=[
+                    "Battery life rated for up to 30 hours of continuous use.",
+                    "Fast charging via USB-C reaches 80% within 45 minutes.",
+                    "Supports Bluetooth 5.3 with multipoint device connection.",
+                ],
+            ),
+            s.AIBackupResearchDossier(
+                title=f"{product} Comprehensive Professional Review Roundup",
+                source_type="PROFESSIONAL_REVIEW",
+                content=(
+                    f"Across leading professional evaluations, the {product} receives praise for its acoustic tuning and ergonomic comfort. "
+                    f"Lab measurements indicate class-leading frequency response with clear vocal reproduction and deep, controlled bass. "
+                    f"Reviewers noted the active noise cancellation attenuates ambient sound by approximately 28 dB across low frequencies. "
+                    f"However, critics observed the microphone performance drops noticeably in windy outdoor environments. "
+                    f"The industrial design is lightweight, though the carrying case footprint is somewhat bulky compared to competitors."
+                ),
+                key_findings=[
+                    "Acoustic performance praised for balanced sound and detailed instrument separation.",
+                    "Active noise cancellation achieves up to 28 dB attenuation.",
+                    "Microphone clarity degrades in windy outdoor conditions.",
+                ],
+            ),
+            s.AIBackupResearchDossier(
+                title=f"{product} Long-Term User Experiences and Community Consensus",
+                source_type="USER_EXPERIENCE",
+                content=(
+                    f"Community feedback from verified owners of the {product} reveals high satisfaction with daily comfort and ease of use. "
+                    f"After six months of daily usage, owners report zero headband cracking or structural hinge wear. "
+                    f"The companion mobile application provides responsive EQ customization and reliable firmware updates. "
+                    f"Minor user complaints center on occasional Bluetooth re-connection latency when switching between paired laptops and phones. "
+                    f"Overall long-term reliability and build quality are widely considered top-tier for its price category."
+                ),
+                key_findings=[
+                    "Long-term headband and hinge durability verified over six months of owner use.",
+                    "Companion mobile app praised for responsive custom EQ options.",
+                    "Occasional Bluetooth reconnection delay reported between multiple devices.",
+                ],
+            ),
+        ]
+        return s.AIBackupResearchResult(dossiers=dossiers)
 
     def _plan_extension(self, context: dict) -> s.PlanExtension:
         # The catalog is authoritative offline; the mock proposes no extra
