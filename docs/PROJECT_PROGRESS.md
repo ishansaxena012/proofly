@@ -12,7 +12,7 @@ This document outlines the recent technical achievements, configurations, and de
 * **Transition to Cloud:** Migrated the Spring Boot backend from using a local Dockerized PostgreSQL instance to a live, cloud-hosted Supabase PostgreSQL database.
 * **IPv4/IPv6 Networking Fixes:** Diagnosed `UnknownHostException` errors caused by Supabase deprecating direct IPv4 connections. Transitioned the backend to use the **Supabase Session Connection Pooler** (PgBouncer) for IPv4 compatibility.
 * **Credential Debugging:** 
-  * Fixed issues where the connection pooler required the project reference in the username (`postgres.icjolsqcnlanbqvgsylw`).
+  * Fixed issues where the connection pooler required the project reference in the username.
   * Fixed authentication failures caused by URL-encoding characters (like `%40` instead of `@`) in the `.env` file.
 * **Startup Scripts:** Updated both `start-backend.bat` (Windows) and `start-backend.sh` (Git Bash) to correctly parse and export `.env` variables before launching Spring Boot, ensuring the backend actually uses the remote database credentials.
 * **Schema Migrations:** Verified that Spring Boot successfully connected to the cloud DB and executed all Flyway database migrations to build the initial schema.

@@ -277,15 +277,29 @@ public class ResearchJobService {
     }
 
     private void enqueueAfterCommit(UUID researchJobId) {
+        Runnable enqueueTask = () -> {
+            try {
+                queue.enqueue(researchJobId);
+            } catch (RuntimeException ex) {
+                log.error("Failed to enqueue research job {} on Redis", researchJobId, ex);
+                try {
+                    fail(researchJobId, "AGENT_FAILURE", "Could not enqueue research job: " + ex.getMessage());
+                } catch (RuntimeException failEx) {
+                    log.warn("Could not mark unqueued job {} as FAILED: {}", researchJobId, failEx.getMessage());
+                }
+                throw ex;
+            }
+        };
+
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    queue.enqueue(researchJobId);
+                    enqueueTask.run();
                 }
             });
         } else {
-            queue.enqueue(researchJobId);
+            enqueueTask.run();
         }
     }
 

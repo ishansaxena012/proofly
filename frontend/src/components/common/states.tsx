@@ -50,12 +50,15 @@ export function ErrorState({
   error,
   onRetry,
   context,
+  title,
   className,
 }: {
   error: unknown;
   onRetry?: () => void;
   /** e.g. "report" — used in copy: "Could not load the report." */
   context?: string;
+  /** Optional override for the alert heading. */
+  title?: string;
   className?: string;
 }) {
   const subject = context ?? "data";
@@ -123,7 +126,7 @@ export function ErrorState({
   return (
     <Alert variant="destructive" className={className}>
       <AlertTriangle aria-hidden="true" />
-      <AlertTitle>Could not load the {subject}</AlertTitle>
+      <AlertTitle>{title ?? `Could not load the ${subject}`}</AlertTitle>
       <AlertDescription className="space-y-3">
         <p>{message}</p>
         {code ? (

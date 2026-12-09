@@ -312,6 +312,7 @@ export function StartResearchForm() {
       {hasError && activeError ? (
         <ErrorState
           context="research job"
+          title="Could not start the research job"
           error={activeError}
           onRetry={() => {
             startResearch.reset();
