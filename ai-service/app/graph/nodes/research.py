@@ -392,6 +392,50 @@ async def web_research_node(ctx: JobContext, state: ResearchState) -> dict:
 # ───────────────────────────── reddit ──────────────────────────────────────
 
 
+async def _reddit_via_search_fallback(
+    ctx: JobContext,
+    queries: list[str],
+    sources: list[Source],
+    documents: list[Document],
+    passages: list[Passage],
+    limitations: list[str],
+) -> None:
+    """Fallback when direct Reddit JSON API is blocked (e.g., 403): use the search provider."""
+    scoped = [f"site:reddit.com {q}" for q in queries]
+    results = await ctx.providers.search.search_many(scoped, limit_per_query=8)
+    reddit_results = [r for r in results if "reddit.com" in r.url.lower()]
+    if not reddit_results:
+        limitations.append("Reddit search fallback returned no discussions for this product.")
+        return
+
+    for result in reddit_results:
+        ctx.budget.check_deadline()
+        if ctx.budget.sources_exhausted():
+            break
+        if not ctx.budget.take_page(result.url):
+            continue
+        text = "\n\n".join(part.strip() for part in (result.title, result.snippet) if part and part.strip())
+        if len(text.split()) < 15:
+            continue
+        record = _make_records(
+            ctx,
+            channel=Channel.REDDIT,
+            url=result.url,
+            title=result.title or result.url,
+            text=text,
+            source_type=SourceType.FORUM_POST,
+            authority=0.50,
+            first_hand=True,
+        )
+        if record is None:
+            break
+        ctx.budget.take_source()
+        source, doc, chunks = record
+        sources.append(source)
+        documents.append(doc)
+        passages.extend(chunks)
+
+
 async def reddit_research_node(ctx: JobContext, state: ResearchState) -> dict:
     plan = state["plan"]
     sources: list[Source] = []
@@ -402,61 +446,70 @@ async def reddit_research_node(ctx: JobContext, state: ResearchState) -> dict:
 
     try:
         ctx.budget.check_deadline()
-        posts = await ctx.providers.reddit.search_many(plan.reddit_queries, limit_per_query=10)
-        if not posts:
-            limitations.append("Reddit search returned no discussions for this product.")
-        candidates = []
-        max_candidates = ctx.budget.source_allowance + 4
-        for post in posts:
-            if len(candidates) >= max_candidates or ctx.budget.sources_exhausted():
-                break
-            if ctx.budget.take_page(post.url):
-                candidates.append(post)
-
-        sem = asyncio.Semaphore(FETCH_CONCURRENCY)
-
-        async def _fetch_reddit(post):
-            async with sem:
-                ctx.budget.check_deadline()
-                return await ctx.providers.reddit.fetch_comments(post, limit=20)
-
-        comment_outcomes = await asyncio.gather(
-            *(_fetch_reddit(p) for p in candidates),
-            return_exceptions=True,
-        )
-
-        for post, outcome in zip(candidates, comment_outcomes, strict=True):
-            ctx.budget.check_deadline()
-            if ctx.budget.sources_exhausted():
-                break
-            if isinstance(outcome, Exception):
-                log.info("reddit comment fetch failed for %s: %s", post.url, outcome)
-                sources.append(_failed_source(Channel.REDDIT, post.url, post.title, str(outcome)))
-                continue
-            comments = outcome
-            body_parts = [post.title, post.selftext]
-            body_parts.extend(comment.body for comment in comments if comment.body.strip())
-            text = "\n\n".join(part.strip() for part in body_parts if part and part.strip())
-            if len(text.split()) < 20:
-                continue
-            record = _make_records(
-                ctx,
-                channel=Channel.REDDIT,
-                url=post.url,
-                title=post.title,
-                text=text,
-                source_type=SourceType.FORUM_POST,
-                authority=0.45 if post.score < 200 else 0.55,
-                first_hand=True,
-                published_at=post.created_at,
+        try:
+            posts = await ctx.providers.reddit.search_many(plan.reddit_queries, limit_per_query=10)
+        except ProviderError as reddit_exc:
+            log.info("direct reddit search failed (%s); falling back to search provider", reddit_exc)
+            await _reddit_via_search_fallback(
+                ctx, plan.reddit_queries, sources, documents, passages, limitations
             )
-            if record is None:
-                break
-            ctx.budget.take_source()
-            source, doc, chunks = record
-            sources.append(source)
-            documents.append(doc)
-            passages.extend(chunks)
+            posts = None
+
+        if posts is not None:
+            if not posts:
+                limitations.append("Reddit search returned no discussions for this product.")
+            candidates = []
+            max_candidates = ctx.budget.source_allowance + 4
+            for post in posts:
+                if len(candidates) >= max_candidates or ctx.budget.sources_exhausted():
+                    break
+                if ctx.budget.take_page(post.url):
+                    candidates.append(post)
+
+            sem = asyncio.Semaphore(FETCH_CONCURRENCY)
+
+            async def _fetch_reddit(post):
+                async with sem:
+                    ctx.budget.check_deadline()
+                    return await ctx.providers.reddit.fetch_comments(post, limit=20)
+
+            comment_outcomes = await asyncio.gather(
+                *(_fetch_reddit(p) for p in candidates),
+                return_exceptions=True,
+            )
+
+            for post, outcome in zip(candidates, comment_outcomes, strict=True):
+                ctx.budget.check_deadline()
+                if ctx.budget.sources_exhausted():
+                    break
+                if isinstance(outcome, Exception):
+                    log.info("reddit comment fetch failed for %s: %s", post.url, outcome)
+                    sources.append(_failed_source(Channel.REDDIT, post.url, post.title, str(outcome)))
+                    continue
+                comments = outcome
+                body_parts = [post.title, post.selftext]
+                body_parts.extend(comment.body for comment in comments if comment.body.strip())
+                text = "\n\n".join(part.strip() for part in body_parts if part and part.strip())
+                if len(text.split()) < 20:
+                    continue
+                record = _make_records(
+                    ctx,
+                    channel=Channel.REDDIT,
+                    url=post.url,
+                    title=post.title,
+                    text=text,
+                    source_type=SourceType.FORUM_POST,
+                    authority=0.45 if post.score < 200 else 0.55,
+                    first_hand=True,
+                    published_at=post.created_at,
+                )
+                if record is None:
+                    break
+                ctx.budget.take_source()
+                source, doc, chunks = record
+                sources.append(source)
+                documents.append(doc)
+                passages.extend(chunks)
     except ProviderError as exc:
         error = str(exc)
     except Exception as exc:  # noqa: BLE001

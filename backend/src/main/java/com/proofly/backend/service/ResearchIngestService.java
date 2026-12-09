@@ -362,6 +362,7 @@ public class ResearchIngestService {
                                       List<ClaimUpsertRequest.EvidenceLink> links,
                                       Set<UUID> jobEvidenceIds) {
         claimEvidence.deleteByClaimId(claimId);
+        claimEvidence.flush();
         // Deduplicate on (evidenceId, relationship) so a retried callback cannot trip the
         // uniqueness constraint on claim_evidence.
         Map<String, ClaimUpsertRequest.EvidenceLink> unique = new LinkedHashMap<>();
