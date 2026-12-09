@@ -12,6 +12,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.proofly.backend.api.dto.CreateBatchResearchResponse;
 import com.proofly.backend.api.dto.CreateResearchResponse;
 import com.proofly.backend.api.dto.EvidenceDto;
 import com.proofly.backend.api.dto.FollowupResponse;
@@ -60,6 +61,38 @@ class ResearchControllerTest {
     @MockitoBean private ResearchEventStreamService eventStreamService;
 
     // ── POST /api/v1/research ────────────────────────────────────────────────
+
+    @Test
+    void acceptsABatchResearchRequestWith202() throws Exception {
+        UUID job2 = UUID.fromString("bbbb1111-2222-3333-4444-555555555555");
+        when(researchJobService.createBatchResearchJobs(any()))
+                .thenReturn(new CreateBatchResearchResponse(List.of(
+                        new CreateBatchResearchResponse.Item(JOB, "Sony WH-1000XM6", ResearchJobStatus.QUEUED),
+                        new CreateBatchResearchResponse.Item(job2, "Dyson V15 Detect", ResearchJobStatus.QUEUED))));
+
+        mockMvc.perform(post("/api/v1/research/batch")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"productQueries\": [\"Sony WH-1000XM6\", \"Dyson V15 Detect\"]}"))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.jobs.length()").value(2))
+                .andExpect(jsonPath("$.jobs[0].researchJobId").value(JOB.toString()))
+                .andExpect(jsonPath("$.jobs[1].productQuery").value("Dyson V15 Detect"));
+    }
+
+    @Test
+    void listsResearchJobsForCurrentUser() throws Exception {
+        when(researchJobService.listResearchJobs(20)).thenReturn(List.of(new ResearchJobDto(
+                JOB, ResearchJobStatus.COMPLETED, "COMPLETED", true,
+                new ProductDto(UUID.randomUUID(), "Sony WH-1000XM6", "Sony WH-1000XM6", "Sony",
+                        "Headphones", "WH-1000XM6"),
+                10, 20, 6, 6, null, null,
+                OffsetDateTime.now(), OffsetDateTime.now(), OffsetDateTime.now())));
+
+        mockMvc.perform(get("/api/v1/research"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].id").value(JOB.toString()))
+                .andExpect(jsonPath("$[0].status").value("COMPLETED"));
+    }
 
     @Test
     void acceptsAResearchRequestWith202() throws Exception {

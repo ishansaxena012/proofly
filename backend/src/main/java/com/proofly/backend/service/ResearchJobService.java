@@ -2,6 +2,8 @@ package com.proofly.backend.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.proofly.backend.api.dto.CreateBatchResearchRequest;
+import com.proofly.backend.api.dto.CreateBatchResearchResponse;
 import com.proofly.backend.api.dto.CreateResearchRequest;
 import com.proofly.backend.api.dto.CreateResearchResponse;
 import com.proofly.backend.api.dto.EvidenceDto;
@@ -113,7 +115,72 @@ public class ResearchJobService {
         return new CreateResearchResponse(jobId, job.getStatus());
     }
 
+    /**
+     * Creates and queues one independent research job per product query so multiple products
+     * can be researched concurrently.
+     */
+    @Transactional
+    public CreateBatchResearchResponse createBatchResearchJobs(CreateBatchResearchRequest request) {
+        ProoflyPrincipal principal = currentUser.requirePrincipal();
+        userProvisioning.ensureUser(principal);
+
+        if (request.productQueries() == null || request.productQueries().isEmpty()) {
+            throw ApiException.validation("productQueries must contain at least one product query");
+        }
+        if (request.productQueries().size() > 10) {
+            throw ApiException.validation("productQueries must contain at most 10 products at a time");
+        }
+
+        boolean demoMode = request.demoMode() != null
+                ? request.demoMode()
+                : properties.research().demoMode();
+
+        List<CreateBatchResearchResponse.Item> created = new java.util.ArrayList<>(request.productQueries().size());
+        for (String raw : request.productQueries()) {
+            String productQuery = raw == null ? "" : raw.trim();
+            if (productQuery.length() < 2) {
+                throw ApiException.validation("Each productQuery must be at least 2 characters");
+            }
+            Product product = products.save(new Product(productQuery));
+            ResearchJob job = jobs.save(new ResearchJob(principal.userId(), product.getId(), demoMode));
+
+            applyStatus(job, ResearchJobStatus.QUEUED, ResearchJobStatus.QUEUED.name());
+            jobs.save(job);
+
+            UUID jobId = job.getId();
+            enqueueAfterCommit(jobId);
+            created.add(new CreateBatchResearchResponse.Item(jobId, productQuery, job.getStatus()));
+        }
+
+        log.info("Created batch of {} research job(s) for user {} (demoMode={})",
+                created.size(), principal.userId(), demoMode);
+        return new CreateBatchResearchResponse(created);
+    }
+
     // ── ownership-scoped reads ───────────────────────────────────────────────
+
+    @Transactional(readOnly = true)
+    public List<ResearchJobDto> listResearchJobs(int limit) {
+        UUID userId = currentUser.requireUserId();
+        int boundedLimit = Math.max(1, Math.min(limit, 50));
+        List<ResearchJob> userJobs = jobs.findByUserIdOrderByCreatedAtDesc(userId).stream()
+                .limit(boundedLimit)
+                .toList();
+        List<UUID> productIds = userJobs.stream()
+                .map(ResearchJob::getProductId)
+                .filter(java.util.Objects::nonNull)
+                .distinct()
+                .toList();
+        Map<UUID, Product> productsById = new java.util.HashMap<>();
+        if (!productIds.isEmpty()) {
+            products.findAllById(productIds).forEach(p -> productsById.put(p.getId(), p));
+        }
+        return userJobs.stream()
+                .map(job -> ResearchJobDto.from(
+                        job,
+                        job.getProductId() == null ? null : productsById.get(job.getProductId())))
+                .toList();
+    }
 
     @Transactional(readOnly = true)
     public ResearchJobDto getResearchJob(UUID researchJobId) {

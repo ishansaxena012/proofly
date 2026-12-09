@@ -76,6 +76,26 @@ def test_execute_rejects_an_empty_query(client):
     assert response.json()["errorCode"] == "VALIDATION_ERROR"
 
 
+def test_execute_batch_accepts_multiple_jobs(client):
+    job_2 = "33333333-3333-4333-8333-333333333333"
+    response = client.post(
+        "/internal/v1/research/execute-batch",
+        json={
+            "jobs": [
+                {"researchJobId": JOB_ID, "productQuery": "Sony WH-1000XM6", "demoMode": True},
+                {"researchJobId": job_2, "productQuery": "Dyson V15 Detect", "demoMode": True},
+            ]
+        },
+        headers={"X-Internal-Key": KEY},
+    )
+    assert response.status_code == 202
+    body = response.json()
+    assert len(body["jobs"]) == 2
+    assert body["jobs"][0]["researchJobId"] == JOB_ID
+    assert body["jobs"][1]["researchJobId"] == job_2
+    assert all(item["accepted"] is True for item in body["jobs"])
+
+
 def test_followup_answers_from_supplied_evidence_only(client):
     response = client.post(
         f"/internal/v1/research/{JOB_ID}/followup",

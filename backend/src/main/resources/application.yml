@@ -52,7 +52,7 @@ proofly:
     max-dispatch-attempts: ${RESEARCH_DISPATCH_MAX_ATTEMPTS:3}
     dispatch-retry-backoff: 2s
   research:
-    max-concurrent-jobs: ${RESEARCH_MAX_CONCURRENT_JOBS:3}
+    max-concurrent-jobs: ${RESEARCH_MAX_CONCURRENT_JOBS:6}
     demo-mode: ${DEMO_MODE:true}
     queue-key: proofly:research:queue
     event-channel-prefix: "proofly:events:"

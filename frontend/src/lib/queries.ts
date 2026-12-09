@@ -25,11 +25,14 @@ import {
   getReport,
   getResearchJob,
   getSources,
+  listResearchJobs,
+  startBatchResearch,
   startResearch,
 } from "@/lib/api";
 import {
   isReportReady,
   isTerminalStatus,
+  type BatchResearchResponse,
   type Evidence,
   type FollowUpAnswer,
   type Report,
@@ -41,6 +44,7 @@ import {
 export const JOB_POLL_INTERVAL_MS = 2500;
 
 export const queryKeys = {
+  jobs: ["research", "list"] as const,
   job: (id: string) => ["research", id] as const,
   report: (id: string) => ["research", id, "report"] as const,
   sources: (id: string) => ["research", id, "sources"] as const,
@@ -115,6 +119,25 @@ export function useEvidence(
   });
 }
 
+export function useResearchJobs(
+  limit = 20,
+  options: { enabled?: boolean } = {},
+): UseQueryResult<ResearchJob[], ApiError> {
+  return useQuery<ResearchJob[], ApiError>({
+    queryKey: [...queryKeys.jobs, limit],
+    queryFn: ({ signal }) => listResearchJobs(limit, signal),
+    enabled: options.enabled ?? true,
+    retry: retryPolicy,
+    refetchInterval: (query) => {
+      const jobs = query.state.data;
+      if (!jobs || jobs.length === 0) return false;
+      return jobs.some((job) => !isTerminalStatus(job.status)) ? JOB_POLL_INTERVAL_MS : false;
+    },
+    refetchIntervalInBackground: false,
+    staleTime: 0,
+  });
+}
+
 export function useStartResearch(): UseMutationResult<
   StartResearchResponse,
   ApiError,
@@ -125,6 +148,24 @@ export function useStartResearch(): UseMutationResult<
     mutationFn: (productQuery: string) => startResearch(productQuery),
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: queryKeys.job(data.researchJobId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.jobs });
+    },
+  });
+}
+
+export function useStartBatchResearch(): UseMutationResult<
+  BatchResearchResponse,
+  ApiError,
+  string[]
+> {
+  const queryClient = useQueryClient();
+  return useMutation<BatchResearchResponse, ApiError, string[]>({
+    mutationFn: (productQueries: string[]) => startBatchResearch(productQueries),
+    onSuccess: (data) => {
+      for (const job of data.jobs) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.job(job.researchJobId) });
+      }
+      queryClient.invalidateQueries({ queryKey: queryKeys.jobs });
     },
   });
 }

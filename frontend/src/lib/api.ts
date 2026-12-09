@@ -10,6 +10,7 @@
 import { getCurrentAccessToken } from "@/lib/auth/session";
 import type {
   ApiErrorBody,
+  BatchResearchResponse,
   ErrorCode,
   Evidence,
   FollowUpAnswer,
@@ -168,6 +169,29 @@ export function startResearch(
   return request<StartResearchResponse>("/research", {
     method: "POST",
     body: { productQuery },
+    signal,
+  });
+}
+
+/** `POST /api/v1/research/batch` */
+export function startBatchResearch(
+  productQueries: string[],
+  signal?: AbortSignal,
+): Promise<BatchResearchResponse> {
+  return request<BatchResearchResponse>("/research/batch", {
+    method: "POST",
+    body: { productQueries },
+    signal,
+  });
+}
+
+/** `GET /api/v1/research` */
+export function listResearchJobs(
+  limit = 20,
+  signal?: AbortSignal,
+): Promise<ResearchJob[]> {
+  return request<ResearchJob[]>("/research", {
+    query: { limit: String(limit) },
     signal,
   });
 }

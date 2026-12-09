@@ -1,5 +1,7 @@
 package com.proofly.backend.api;
 
+import com.proofly.backend.api.dto.CreateBatchResearchRequest;
+import com.proofly.backend.api.dto.CreateBatchResearchResponse;
 import com.proofly.backend.api.dto.CreateResearchRequest;
 import com.proofly.backend.api.dto.CreateResearchResponse;
 import com.proofly.backend.api.dto.EvidenceDto;
@@ -67,6 +69,24 @@ public class ResearchController {
     public ResponseEntity<CreateResearchResponse> createResearch(@Valid @RequestBody CreateResearchRequest request) {
         CreateResearchResponse response = researchJobService.createResearchJob(request);
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
+    }
+
+    @PostMapping("/batch")
+    @Operation(summary = "Start research jobs for multiple products concurrently")
+    @ApiResponse(responseCode = "202", description = "Jobs accepted and queued")
+    @ApiResponse(responseCode = "400", description = "Invalid or empty product queries",
+            content = @Content(schema = @Schema(implementation = ApiErrorResponse.class)))
+    public ResponseEntity<CreateBatchResearchResponse> createBatchResearch(
+            @Valid @RequestBody CreateBatchResearchRequest request) {
+        CreateBatchResearchResponse response = researchJobService.createBatchResearchJobs(request);
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
+    }
+
+    @GetMapping
+    @Operation(summary = "List the current user's research jobs, newest first")
+    public List<ResearchJobDto> listResearch(
+            @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        return researchJobService.listResearchJobs(limit);
     }
 
     @GetMapping("/{id}")

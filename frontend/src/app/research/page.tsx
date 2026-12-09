@@ -30,11 +30,12 @@ export default function ResearchPage() {
         <p className="text-[11px] font-medium uppercase tracking-[0.22em] text-muted-foreground">
           New research job
         </p>
-        <h1 className="display mt-4 text-4xl font-semibold">Research a product</h1>
+        <h1 className="display mt-4 text-4xl font-semibold">Research products</h1>
         <p className="prose-readable mt-4">
-          Proofly will resolve your query to one canonical product, gather independent
-          sources across the web, Reddit and YouTube, extract structured evidence, verify
-          each generated claim against it, and produce a report you can audit line by line.
+          Proofly resolves each query to a canonical product, gathers independent sources across
+          the web, Reddit and YouTube, extracts structured evidence, verifies each generated claim
+          against it, and produces reports you can audit line by line — one product at a time or
+          multiple in parallel.
         </p>
       </header>
 

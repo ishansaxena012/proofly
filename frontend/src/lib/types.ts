@@ -152,6 +152,17 @@ export interface StartResearchResponse {
   status: ResearchJobStatus;
 }
 
+/** `POST /api/v1/research/batch` → 202 */
+export interface BatchResearchJobItem {
+  researchJobId: string;
+  productQuery: string;
+  status: ResearchJobStatus;
+}
+
+export interface BatchResearchResponse {
+  jobs: BatchResearchJobItem[];
+}
+
 /** `GET /api/v1/research/{id}/sources` */
 export interface ResearchSource {
   id: string;
